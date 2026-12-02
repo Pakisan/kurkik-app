@@ -8,6 +8,10 @@
 #   Pulsar   staging (4.0) and prod (5.0) differ in shop/orders/paid's partitions and the namespace's message TTL, and
 #            prod has a refunds topic and an audit subscription staging has not. Both grant billing and checkout what
 #            they use, hold an Avro schema for shop/orders/created, and have 25 orders on it nobody has read yet.
+#            Both run kurkik-pulsar's processors through their function worker: enrich (created -> enriched),
+#            normalise (raw -> normalised, through a SerDe of its own) and the source ticks; prod runs enrich twice
+#            over, and only staging has the sink audit-log (enriched -> out of Pulsar). Prod's disaster-recovery cluster
+#            (5.0, like prod) is behind: shop/orders sets nothing, paid has 8 partitions to prod's 6, and a legacy topic is left over.
 #   SQS      prod's orders-queue hides messages for 60 s rather than 30, gives up after 3 receives rather than 5, and
 #            prod has an audit-queue anyone may send to. Both encrypt orders-queue and orders-dlq with SQS's own keys
 #            and orders-events.fifo with KMS, let SNS's orders topic send to orders-queue, let only orders-queue send
@@ -163,10 +167,78 @@ shop_prod() {
   filled pulsar-prod
 }
 
+# ---- Pulsar functions, sources and sinks ----
+#
+# kurkik-pulsar's own: a function (enrich), a function reading and writing through a SerDe of its own (normalise), a
+# source (ticks, into Pulsar) and a sink (audit-log, out of it) - the IO pair a sync between systems is made of. One jar,
+# pulsar/kurkik-processors.jar (built from kurkik's sources for Java 17), copied into each broker and deployed through
+# its function worker. Staging runs all four; prod runs
+# enrich twice over and no audit-log, so a scan, an export and a diff have something to tell apart.
+
+PROCESSORS=pulsar/kurkik-processors.jar
+FIXTURES=com.github.pakisan.kurkik.pulsar.fixtures
+
+processors_jar() {
+  [ -f "$PROCESSORS" ] || { echo "  skipped: demo/$PROCESSORS is missing - check it out again"; return 1; }
+}
+
+# The worker answers before its leader is elected, and a deploy then half-happens: wait for the leader, a minute at most.
+worker_ready() {
+  local service=$1
+  for _ in $(seq 1 30); do
+    compose exec -T "$service" bin/pulsar-admin functions-worker get-cluster-leader > /dev/null 2>&1 && return 0
+    sleep 2
+  done
+  echo "  skipped: $service's function worker has no leader"; return 1
+}
+
+# Deploys unless it is there already: $1 service, $2 functions|sources|sinks, $3 name, then the create arguments.
+processor() {
+  local service=$1 kind=$2 name=$3; shift 3
+  compose exec -T "$service" bin/pulsar-admin "$kind" get --tenant shop --namespace orders --name "$name" > /dev/null 2>&1 && return 0
+  compose exec -T "$service" bin/pulsar-admin "$kind" create --tenant shop --namespace orders --name "$name" "$@" > /dev/null 2>&1 \
+    || echo "  $service: $kind $name could not be deployed"
+}
+
+processors() {
+  local service=$1 parallelism=$2 sink=$3
+  processors_jar && worker_ready "$service" || return 0
+  compose cp "$PROCESSORS" "$service:/pulsar/kurkik-processors.jar" > /dev/null 2>&1
+  pulsar "$service" topics create persistent://shop/orders/raw
+  processor "$service" functions enrich --jar /pulsar/kurkik-processors.jar --classname $FIXTURES.Enrich \
+    --inputs persistent://shop/orders/created --output persistent://shop/orders/enriched --subs-name enrich --parallelism "$parallelism"
+  processor "$service" functions normalise --jar /pulsar/kurkik-processors.jar --classname $FIXTURES.Normalise \
+    --custom-serde-inputs "{\"persistent://shop/orders/raw\":\"$FIXTURES.OrderSerDe\"}" --output-serde-classname $FIXTURES.OrderSerDe \
+    --output persistent://shop/orders/normalised --subs-name normalise
+  processor "$service" sources ticks --archive /pulsar/kurkik-processors.jar --classname $FIXTURES.Ticks \
+    --destination-topic-name persistent://shop/orders/ticks
+  if [ "$sink" = yes ]; then
+    processor "$service" sinks audit-log --archive /pulsar/kurkik-processors.jar --classname $FIXTURES.AuditLog \
+      --inputs persistent://shop/orders/enriched --subs-name audit-log
+  fi
+  # A few raw orders, for normalise to read through its SerDe; only into an empty topic, so a second run adds none.
+  if compose exec -T "$service" bin/pulsar-admin topics stats-internal persistent://shop/orders/raw 2>/dev/null | grep -q '"numberOfEntries" : 0'; then
+    compose exec -T "$service" bin/pulsar-client produce persistent://shop/orders/raw -m 'o-1;12.50' -n 5 > /dev/null 2>&1 || true
+  fi
+}
+
 echo "Pulsar staging, 4.0 (http://localhost:18080)"
 when pulsar-staging -- shop_staging
+when pulsar-staging -- processors pulsar-staging 1 yes
 echo "Pulsar prod, 5.0 (http://localhost:28080)"
 when pulsar-prod -- shop_prod
+when pulsar-prod -- processors pulsar-prod 2 no
+
+# Prod's disaster-recovery cluster, set up once and left behind: shop/orders with none of prod's policies, paid split
+# into 8 partitions where prod has 6, and a topic prod has since dropped. A sync of prod's document brings it into line.
+shop_dr() {
+  pulsar pulsar-dr tenants create shop --allowed-clusters standalone
+  pulsar pulsar-dr namespaces create shop/orders
+  pulsar pulsar-dr topics create-partitioned-topic persistent://shop/orders/paid --partitions 8
+  pulsar pulsar-dr topics create persistent://shop/orders/legacy
+}
+echo "Pulsar disaster recovery, 5.0 (http://localhost:38080)"
+when pulsar-dr -- shop_dr
 
 aws() {
   local account=$1; shift

@@ -5,12 +5,12 @@
 # Ports are off the defaults (19092, 29092, 18080, 28080, 18081, 14566), so a Kafka, a Pulsar, a registry or a
 # LocalStack already running on this machine is left alone. Nothing is kept: `docker compose -f demo/docker-compose.yml down` forgets it.
 #
-# Each service has a small heap and a memory limit, about 5 GB in all: two Pulsar standalones left to size themselves
+# Each service has a small heap and a memory limit, about 5.5 GB in all: two Pulsar standalones left to size themselves
 # take most of a Docker VM, and the kernel then kills whichever container it likes - one that is not part of the demo.
 name: kurkik-demo
 
 x-kafka: &kafka
-  image: apache/kafka:3.9.1
+  image: apache/kafka:4.4.0
   mem_limit: 640m
   healthcheck:
     test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:$${PORT} > /dev/null 2>&1"]
@@ -30,12 +30,22 @@ x-kafka-env: &kafka-env
   KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
   KAFKA_HEAP_OPTS: -Xms256m -Xmx256m
 
-# Standalone, without the functions worker and the stream storage: a cluster to read, started in seconds.
+# Standalone, with its function worker and without the stream storage: functions, sources and sinks to read, run on
+# the broker's own threads (the thread runtime) rather than a JVM each. Package management off: an uploaded jar stays
+# with the processor that uses it, and seed.sh can deploy again after a processor is deleted.
 x-pulsar: &pulsar
-  command: bin/pulsar standalone --no-functions-worker --no-stream-storage
-  mem_limit: 1400m
+  command: >-
+    sh -c "bin/apply-config-from-env.py conf/standalone.conf && bin/gen-yml-from-env.py conf/functions_worker.yml &&
+    exec bin/pulsar standalone --no-stream-storage"
+  mem_limit: 1600m
   environment:
-    PULSAR_MEM: -Xms256m -Xmx256m -XX:MaxDirectMemorySize=256m
+    PULSAR_MEM: -Xms256m -Xmx384m -XX:MaxDirectMemorySize=256m
+    PF_functionRuntimeFactoryClassName: org.apache.pulsar.functions.runtime.thread.ThreadRuntimeFactory
+    PULSAR_PREFIX_enablePackagesManagement: "false"
+    PULSAR_PREFIX_functionsWorkerEnablePackageManagement: "false"
+    # A standalone deletes a topic nobody produces to or subscribes to within a minute: prod's refunds would be gone
+    # before the walkthrough reaches it.
+    PULSAR_PREFIX_brokerDeleteInactiveTopicsEnabled: "false"
   healthcheck:
     test: ["CMD-SHELL", "curl -sf http://localhost:8080/admin/v2/brokers/health > /dev/null"]
     interval: 5s
@@ -89,6 +99,13 @@ services:
     <<: *pulsar
     image: apachepulsar/pulsar:5.0.0
     ports: ["28080:8080"]
+
+  # Prod's disaster-recovery cluster, on prod's line: what kurkik pulsar sync brings into line with prod - sync is 4 to 4
+  # and 5 to 5, so staging's 4.0 document is refused here as it is on prod.
+  pulsar-dr:
+    <<: *pulsar
+    image: apachepulsar/pulsar:5.0.0
+    ports: ["38080:8080"]
 
   # One LocalStack, two accounts: an access key id of twelve digits is the account it acts in.
   localstack:

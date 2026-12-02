@@ -23,6 +23,10 @@ connections:
     protocol: pulsar
     clientVersion: V5_0
     adminUrl: http://localhost:28080
+  - name: shop-dr
+    protocol: pulsar
+    clientVersion: V5_0
+    adminUrl: http://localhost:38080
   - name: queues-staging
     protocol: sqs
     region: us-east-1

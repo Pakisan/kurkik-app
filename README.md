@@ -74,10 +74,11 @@ info  AWS profiles: none
 - **Fail the build on drift.** Run the same diff in CI/CD. An incomplete check is never reported as a pass.
 
 ```bash
-kurkik topology prod --consumers              # what prod holds
-kurkik export staging                         # staging, written down as AsyncAPI
-kurkik diff staging-kafka.yaml prod           # exit 2: drift
+kurkik kafka scan prod --groups               # what prod holds
+kurkik kafka export staging                   # staging, written down as AsyncAPI
+kurkik kafka diff staging-kafka.yaml prod     # exit 2: drift
 kurkik kafka sync staging-kafka.yaml prod --dry-run
+kurkik pulsar migrate-diff shop-staging shop-prod   # Pulsar 4.0 against 5.0, every setting mapped
 kurkik                                        # the terminal UI
 claude mcp add kurkik -- kurkik mcp           # any MCP client
 ```
